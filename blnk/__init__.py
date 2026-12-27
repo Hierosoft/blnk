@@ -1120,32 +1120,25 @@ class BLink:
     def getExec(self, key='Exec', split=None):
         '''Get Exec (or another key) from the blnk file.
 
-        Be careful when filling in paths from cwd here. This function
-        will keep the quotes to ensure paths with spaces work, and to
-        ensure the original syntax of the line is kept.
+        A Path is a single filesystem target, even when it contains
+        spaces or apostrophes. Only command lines need shell quoting.
 
         Args:
             key (str, optional): Key desired. Defaults to "Exec".
             split (bool, optional): Whether to use shlex.split
                 to analyze it (for cross-platform corrections).
-                Defaults to False *unless* key is 'Path' then True.
+                Defaults to True for 'Exec' and False for other keys.
 
         Returns:
             tuple(str): value of Exec or other specified key, then error
                 or None.
-                - *Always* use shlex.split on the return (if not None),
-                  even if Type is not "Application", because single
-                  quotes need to be removed!
+                Use shlex.split on the result only for commands.
         '''
         prefix = "[getExec] "  # noqa: F841
         if split is None:
             split = (key == 'Exec')
         trySection = BLink.SECTION_BLINK  # formerly BLink.SECTION_GLOBAL
         section, v = self.getBranch(trySection, key)
-        # Warning: don't remove quotes yet, because shlex.split
-        #   is done later! Removing the quotes now would split more
-        #   parts than should be.
-        # logger.debug(prefix+"got v={}".format(v))
 
         if v is None:
             path = self.path
@@ -1163,6 +1156,8 @@ class BLink:
             msg = "WARNING: \"{}\" was in {}".format(key, sectionMsg)
         if v is None:
             return None, msg
+        if not split:
+            v = not_quoted(v, key=key)
         path = v
 
         if path.startswith("~/"):
@@ -1292,8 +1287,9 @@ class BLink:
                                         BLink.cloud_name,
                                         case_sensitive=False)
 
-        # logger.debug(prefix+"got path={}".format(path))
-        if platform.system() == "Windows":
+        if not split:
+            old_parts = [path]
+        elif platform.system() == "Windows":
             # old_parts = shlex.split(path)
             # ^ removes backslashes \ !!
             #   https://github.com/mesonbuild/meson/issues/5726
@@ -1323,16 +1319,7 @@ class BLink:
                     .format(old_parts[0]))
         old_parts[0] = abs0
 
-        # NOTE: Extra '' marks should *not* matter, since no_quotes is used
-        # if len(old_parts) == 1:
-        #     # Prevent adding extra '' marks
-        #     path = old_parts[0]
-        # else:
-        if split:
-            path = shlex.join(old_parts)
-
-        # else:
-        #    print('* using existing relative target "{}"'.format(old_parts))
+        path = shlex.join(old_parts) if split else old_parts[0]
 
         if path != v:
             logger.warning(prefix+"changed \"{}\" to \"{}\"".format(v, path))
@@ -1506,12 +1493,10 @@ class BLink:
         # NOTE: %USERPROFILE%, $HOME, ~, or such should already be
         #   replaced by getExec.
         exists_fn = os.path.isfile
-        execParts = shlex.split(Exec)
-        if len(execParts) > 1:
-            Exec = execParts[0]
         if Type == "Directory":
             exists_fn = os.path.isdir
         elif Type == "Application":
+            execParts = shlex.split(Exec)
             echo0('* running application {}'.format(execParts))
             return BLink._run_parts(execParts, check=True, cwd=cwd)
         elif Type == "Link":
@@ -1533,7 +1518,7 @@ class BLink:
             return 0
         if Type == "Directory":
             echo0('* opening directory "{}"'.format(Exec))
-            execParts = ['xdg-open', not_quoted(Exec, key='_run() arg')]
+            execParts = ['xdg-open', Exec]
             return BLink._run_parts(execParts, check=True, cwd=cwd)
         thisOpenCmd = None
         if "://" not in Exec:
@@ -1704,30 +1689,18 @@ class BLink:
                 )
             return BLink._run(url, Type)
         source_key = 'Exec'
-        split = True
-        if self.get('Type') in ["Directory", "File"]:
-            # old_v = self.get('Exec')
-            try_v = self.get('Path')
-            if try_v is not None:
-                # Created by a version of blnk >= 2022-11-02
-                # 1:00 PM ET
-                source_key = 'Path'
-                # ^ blnk uses Path at least until
-                #   gitlab.freedesktop.org/xdg/xdg-utils/-/issues/210
-                #   is resolved.
-                split = False
+        # Older File and Directory shortcuts stored their path in Exec.
+        is_path = Type in ["Directory", "File"]
+        if is_path and self.get('Path') is not None:
+            source_key = 'Path'
 
-        execStr, err = self.getExec(key=source_key, split=split)
-        # ^ Adds single quotes as necessary!
-        # ^ Makes the path absolute
-        if self.get('Type') in ["Directory", "File"]:
+        execStr, err = self.getExec(key=source_key, split=not is_path)
+        if is_path:
             if not execStr:
                 raise KeyError("Missing {}".format(source_key))
-            if not os.path.exists(not_quoted(execStr)):
+            if not os.path.exists(execStr):
                 raise FileNotFoundError('There is no "{}"'
                                         .format(execStr))
-            # Do *not change to not_quoted yet* though, or _run
-            #   will split it wrong if there are spaces!
         # exec_parts = None
         if err is not None:
             echo0(err)
@@ -1762,8 +1735,6 @@ class BLink:
         # - However, _run detects Type=Directory and handles that.
         # echo0("Trying _run...")
         cwd, PathErr = self.getExec(key='Path')
-        # ^ Resolves relative paths, but also adds quotes, so:
-        cwd = not_quoted(cwd)
         if PathErr is not None:
             echo0(PathErr)
         else:
